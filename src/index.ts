@@ -14,7 +14,7 @@ import { chmodSync, readFileSync, writeFileSync } from 'node:fs';
 import { McpServer } from '@modelcontextprotocol/server';
 import { StdioServerTransport } from '@modelcontextprotocol/server/stdio';
 
-import { loadConfig, OWNER, type Config } from './config.js';
+import { callable, loadConfig, OWNER, type Config } from './config.js';
 import { ConfigError } from './errors.js';
 import { bundledVersion, miladkaRequired, outsideMiladka, vaultConfigPath } from './location.js';
 import { inQuietHours, ownerRule, startOfToday } from './rules.js';
@@ -50,7 +50,7 @@ function resolveConfigPath(argv: string[]): string {
 
 function instructions(config: Config): string {
   const { settings } = config;
-  const others = Object.keys(settings.recipients);
+  const others = callable(config).map((c) => c.name);
   return [
     'This server phones people and reads them a message out loud.',
     `The owner is "${OWNER}".`,
@@ -86,7 +86,7 @@ async function check(argv: string[]): Promise<number> {
     const today = await countCallsSince(keys, settings, startOfToday(settings.timezone));
     const quiet = inQuietHours(settings) ? ', teď jsou klidné hodiny' : '';
     process.stdout.write(
-      `ok: ${NAME} ${VERSION}, klíče fungují, majitel nastaven, dalších lidí ${Object.keys(settings.recipients).length}, ` +
+      `ok: ${NAME} ${VERSION}, klíče fungují, majitel nastaven, kontaktů ${Object.keys(config.contacts).length} (volat smí ${callable(config).length}), ` +
         `volání na jiná čísla ${settings.call_other_numbers ? 'zapnuté' : 'vypnuté'}, dnes ${today} z ${settings.daily_limit} hovorů${quiet}\n`,
     );
     return await checkIncoming(config);

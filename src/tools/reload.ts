@@ -4,7 +4,7 @@
 import type { McpServer } from '@modelcontextprotocol/server';
 import * as z from 'zod';
 
-import { loadConfig, type Config } from '../config.js';
+import { callable, loadConfig, type Config } from '../config.js';
 import { asJson, runTool } from './shared.js';
 
 /**
@@ -32,7 +32,8 @@ export function registerReloadTool(server: McpServer, current: () => Config, rep
         return asJson({
           reloaded: true,
           call_owner_when: settings.call_owner_when ?? [],
-          recipients: Object.keys(settings.recipients),
+          contacts: Object.keys(config.contacts).length,
+          may_call: callable(config).map((c) => c.name),
           call_other_numbers: settings.call_other_numbers,
           voice: settings.voice,
           quiet_hours: settings.quiet_hours,

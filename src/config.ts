@@ -27,8 +27,35 @@ const phoneNumber = z.string().regex(E164, 'číslo musí být v mezinárodním 
 const clock = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'čas ve tvaru HH:MM, například 22:00');
 const EFFORT = z.enum(['low', 'medium', 'high', 'xhigh', 'max']);
 
-/** The name the owner goes by in tel_call. A recipient may not take it. */
+/** The name the owner goes by in tel_call. A contact may not take it. */
 export const OWNER = 'owner';
+
+const contactSchema = z.union([
+  phoneNumber,
+  z
+    .object({
+      number: phoneNumber,
+      call: z.boolean().default(false),
+      informal: z.boolean().default(false),
+      address: z.string().min(1).max(60).optional(),
+      about: z.string().min(1).max(300).optional(),
+      // Said to them as it is: no "AI" required, for people who know the
+      // secretary is one (Karel, 16. 12. 2026).
+      greeting: z.string().min(5).max(300).optional(),
+    })
+    .strict(),
+]);
+
+/** One person from the address book, with the defaults filled in. */
+export interface Contact {
+  name: string;
+  number: string;
+  call: boolean;
+  informal: boolean;
+  address?: string;
+  about?: string;
+  greeting?: string;
+}
 
 /**
  * A two-way conversation (phase 2): Twilio converts speech to text and back,
@@ -197,6 +224,25 @@ export const incomingSchema = z
     // The secretary herself does not get it: she knows nothing about the
     // owner's contacts and cannot give them away (Karel, 10. 10. 2026).
     hints: z.array(z.string().min(1).max(60)).max(60).optional(),
+    // Tykání instead of vykání with callers who are not in the contacts.
+    informal: z.boolean().default(false),
+    // The greeting for a contact with "address", {address} stands for it.
+    // known_greeting for vykání has to say an AI answers; known_greeting_informal
+    // is for people on tykání, who know (Karel, 16. 12. 2026). Without the
+    // template that fits, the contact gets the usual greeting.
+    known_greeting: z
+      .string()
+      .min(10)
+      .max(300)
+      .refine((text) => /\bAI\b/.test(text), 'pozdrav pro známé (vykání) musí říct, že hovor bere AI asistentka (slovo „AI")')
+      .refine((text) => text.includes('{address}'), 'pozdrav pro známé musí obsahovat {address} (oslovení)')
+      .optional(),
+    known_greeting_informal: z
+      .string()
+      .min(5)
+      .max(300)
+      .refine((text) => text.includes('{address}'), 'pozdrav pro známé musí obsahovat {address} (oslovení)')
+      .optional(),
     // What the caller hears first. It has to say that an AI assistant answers.
     greeting: z
       .string()
@@ -224,9 +270,16 @@ export const settingsSchema = z
     // list says the same explicitly. The server hands the list to the assistant
     // in its instructions, so it holds in every conversation.
     call_owner_when: z.array(z.string().min(3).max(300)).max(20).optional(),
-    // Others she may call, only when the owner asks and only with the text he
-    // gives. Empty means nobody, not anybody.
-    recipients: z.record(z.string().min(1), phoneNumber).default({}),
+    // The owner's address book (Karel, 16. 12. 2026). A bare number only
+    // names the caller in the message to the owner. Everything else is
+    // switched on per person: call (Miládka may phone them, only when the
+    // owner asks and with his text), informal (tykání, both ways), address
+    // (the vocative, "Radku", "pane Šustku": the greeting then names them and
+    // the secretary does not ask who is calling), about (who they are, the
+    // secretary gets it for their call), greeting (their own greeting).
+    contacts: z.record(z.string().min(1), contactSchema).default({}),
+    // Until 0.4.0: people she may call. Read as contacts with call on.
+    recipients: z.record(z.string().min(1), phoneNumber).optional(),
     // A number that is in neither list, on the owner's word in the chat. Every
     // such call needs the owner's click: the tool is marked as requiring user
     // interaction, which Claude Code honours in every permission mode.
@@ -279,6 +332,8 @@ export type Keys = z.infer<typeof keysSchema>;
 
 export interface Config {
   settings: Settings;
+  /** The address book: contacts plus the old recipients (call on), by name. */
+  contacts: Record<string, Contact>;
   keys: Keys;
   configPath: string;
   /** The passwords file the keys came from; null when they came from the environment. */
@@ -324,9 +379,7 @@ export async function loadConfig(configPath: string): Promise<Config> {
   if (!parsed.success) throw new ConfigError(`Nastavení ${configPath}: ${describe(parsed.error)}`);
   const settings = parsed.data;
 
-  if (OWNER in settings.recipients) {
-    throw new ConfigError(`Nastavení ${configPath}: "${OWNER}" je jméno majitele, v recipients ho použij pro někoho jiného pod jiným jménem.`);
-  }
+  const contacts = contactBook(settings, configPath);
   try {
     new Intl.DateTimeFormat('en-GB', { timeZone: settings.timezone });
   } catch {
@@ -351,5 +404,41 @@ export async function loadConfig(configPath: string): Promise<Config> {
     keys = parsedKeys.data;
   }
 
-  return { settings, keys, configPath, passwordsPath };
+  return { settings, keys, configPath, passwordsPath, contacts };
+}
+
+/** The address book with defaults filled in; the old recipients come in with call on. */
+function contactBook(settings: Settings, configPath: string): Record<string, Contact> {
+  const book: Record<string, Contact> = {};
+  for (const [name, entry] of Object.entries(settings.contacts)) {
+    book[name] = typeof entry === 'string' ? { name, number: entry, call: false, informal: false } : { name, ...entry };
+  }
+  for (const [name, number] of Object.entries(settings.recipients ?? {})) {
+    if (name in book) {
+      throw new ConfigError(`Nastavení ${configPath}: "${name}" je v contacts i v recipients. Nech ho jen v contacts (s "call": true, když mu smí volat).`);
+    }
+    book[name] = { name, number, call: true, informal: false };
+  }
+  if (OWNER in book) {
+    throw new ConfigError(`Nastavení ${configPath}: "${OWNER}" je jméno majitele, v contacts ho použij pro někoho jiného pod jiným jménem.`);
+  }
+  return book;
+}
+
+/** Whether two numbers are the same; the national part decides (777123456 and +420777123456). */
+export function sameNumber(a: string, b: string): boolean {
+  const x = a.replace(/\D/g, '');
+  const y = b.replace(/\D/g, '');
+  if (x.length < 9 || y.length < 9) return false;
+  return x.endsWith(y) || y.endsWith(x);
+}
+
+/** The contact calling from this number, or null. */
+export function contactByNumber(config: Config, number: string): Contact | null {
+  return Object.values(config.contacts).find((c) => sameNumber(c.number, number)) ?? null;
+}
+
+/** The people Miládka may phone on the owner's word. */
+export function callable(config: Config): Contact[] {
+  return Object.values(config.contacts).filter((c) => c.call);
 }

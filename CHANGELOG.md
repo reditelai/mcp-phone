@@ -5,6 +5,21 @@ Formát vychází z [Keep a Changelog](https://keepachangelog.com/cs/1.1.0/),
 
 ## [Nevydáno]
 
+## [0.4.0] - 2026-12-16
+
+Adresář kontaktů: sekretářka pozná, kdo volá, a známé pozdraví jménem a krátce, s tykáním, když si s nimi majitel tyká.
+
+- `recipients` nahrazuje `contacts`. V základu jméno a číslo: ve vzkazu z příchozího hovoru je jméno volajícího (`kdo`). U každého člověka se zvlášť zapíná `call` (smí mu volat na pokyn majitele), `informal` (tykání v obou směrech), `address` (oslovení), `about` (kdo to je, ví to sekretářka) a `greeting` (vlastní pozdrav). Karel a Věrka 16. 12. 2026: dlouhý pozdrav zdržoval lidi, kteří volají pořád.
+- Pozdrav pro známé ze šablon `incoming.known_greeting` (vykání, musí obsahovat „AI") a `incoming.known_greeting_informal` (tykání). Se jménem v pozdravu se sekretářka neptá, kdo volá.
+- `incoming.informal`: tykání i neznámým, na přání majitele.
+- Starý klíč `recipients` dál funguje jako kontakty s `call: true`.
+
+### Při aktualizaci
+
+- Se souhlasem uživatele převeď `recipients` v `system/phone.json` do `contacts`: každého člověka jako `{"number": "…", "call": true}`, pak klíč `recipients` smaž a `tel_reload_config`. Kdo smí komu volat, se nemění. Do té doby platí `recipients` beze změny.
+- Nabídni adresář jednou větou: „Můžu si uložit lidi, kteří vám často volají. Sekretářka je pak pozná a pozdraví jménem.“ Když chce, postupuj podle návodu (Část B, Adresář; Část D, Pozdrav pro známé).
+- Službu příchozích hovorů po aktualizaci restartuj (`systemctl --user restart mcp-phone-prichozi`) a znovu spusť hlídač vzkazů.
+
 ## [0.3.27] - 2026-11-15
 
 Sekretářka nebere každou větu jako vzkaz a nenechává si opakovat, čemu rozuměla.

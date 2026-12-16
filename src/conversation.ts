@@ -28,7 +28,7 @@ import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'no
 import { createSdkMcpServer, query, tool, type SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import { WebSocketServer, type WebSocket } from 'ws';
 
-import type { Config } from './config.js';
+import type { Config, Contact } from './config.js';
 import { ToolError } from './errors.js';
 import { vaultRoot } from './location.js';
 import type { ServerEvent } from './measure.js';
@@ -48,7 +48,7 @@ export interface Line {
  */
 export interface Callee {
   number: string;
-  /** "majitel" for the owner, else the name from recipients or the number. */
+  /** "majitel" for the owner, else the name from the contacts or the number. */
   name: string;
   owner: boolean;
   /** They called us (incoming call, a forwarded one): the session takes a message. */
@@ -918,4 +918,15 @@ export function startSession(config: Config, vaultDir: string, claude: string, c
       if (!callee.owner) setTimeout(() => rmSync(cwd, { recursive: true, force: true }), 5000).unref();
     },
   };
+}
+
+/** What the session knows about a contact it calls: who they are, how to address them. */
+export function contactNote(contact: Contact): string {
+  return [
+    `You are calling ${contact.name}${contact.about !== undefined ? ` (${contact.about})` : ''}.`,
+    contact.address !== undefined ? `Address them as "${contact.address}".` : '',
+    contact.informal ? 'Use the informal form (tykání) for the whole call.' : '',
+  ]
+    .filter((line) => line !== '')
+    .join(' ');
 }

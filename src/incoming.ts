@@ -28,7 +28,7 @@ import { dirname, join, relative, resolve } from 'node:path';
 import { WebSocketServer, type WebSocket } from 'ws';
 
 import { logCall } from './calllog.js';
-import { loadConfig, OWNER, type Config } from './config.js';
+import { contactByNumber, loadConfig, OWNER, sameNumber, type Config, type Contact } from './config.js';
 import {
   conversationVaultDir,
   escapeXml,
@@ -118,6 +118,8 @@ export interface QueuedMessage {
   druh: 'rozhovor' | 'zaznamnik' | 'odmitnuto' | 'majitel' | 'pin';
   cas: string;
   od: string;
+  /** The caller's name from the owner's contacts, when the number is there. */
+  kdo?: string;
   presmerovano_z: string;
   delka_s: number;
   /** Transcript or recording, relative to the vault. */
@@ -151,17 +153,9 @@ function say(config: Config, text: string): string {
   return `<Say voice="${escapeXml(settings.voice)}" language="${escapeXml(settings.language)}">${escapeXml(pronounced(text, settings.language))}</Say>`;
 }
 
-/**
- * Whether two numbers are the same line. Twilio gives ForwardedFrom without
- * the country code sometimes (777123456 for +420777123456), so the national
- * part decides.
- */
-export function sameNumber(a: string, b: string): boolean {
-  const x = a.replace(/\D/g, '');
-  const y = b.replace(/\D/g, '');
-  if (x.length < 9 || y.length < 9) return false;
-  return x.endsWith(y) || y.endsWith(x);
-}
+// Twilio gives ForwardedFrom without the country code sometimes, so numbers
+// are compared by their national part (sameNumber, in config.ts).
+export { sameNumber };
 
 /**
  * Whether a call may reach the secretary. With owner_lines set: a call
@@ -263,6 +257,40 @@ export function addPinFailure(config: Config): boolean {
 export function onVacation(config: Config): NonNullable<Config['settings']['incoming']['vacation']> | null {
   const vacation = config.settings.incoming.vacation;
   return vacation !== undefined && today(config) <= vacation.until ? vacation : null;
+}
+
+/**
+ * What a caller from the contacts hears first: their own greeting, or the
+ * template for known callers with their address. Null = the usual greeting.
+ */
+export function contactGreeting(config: Config, contact: Contact): string | null {
+  if (contact.greeting !== undefined) return contact.greeting;
+  if (contact.address === undefined) return null;
+  const incoming = config.settings.incoming;
+  const template = contact.informal ? incoming.known_greeting_informal : incoming.known_greeting;
+  return template === undefined ? null : template.replaceAll('{address}', contact.address);
+}
+
+/**
+ * The secretary's task for a caller from the contacts: who they are, and with
+ * a greeting by name no "who is calling". She learns only this caller's entry,
+ * nothing about the owner's other contacts.
+ */
+export function contactTask(task: string, contact: Contact, greetedByName: boolean): string {
+  const extra = [
+    `The caller is ${contact.name}${contact.about !== undefined ? ` (${contact.about})` : ''}, recognised by their number from the owner's contacts.`,
+    greetedByName
+      ? 'The greeting already addressed them by name: do not ask who is calling or for their name, go straight to what they want to pass on.'
+      : 'Do not ask for their name: you know who they are.',
+    contact.address !== undefined ? `You may address them as "${contact.address}": it comes from the owner, not from speech recognition.` : '',
+    contact.informal ? 'Use the informal form (tykání) for the whole call, whatever is said above about vykání.' : '',
+  ];
+  return `${task} ${extra.filter((line) => line !== '').join(' ')}`;
+}
+
+/** The secretary's task for a caller who is not in the contacts, with incoming.informal. */
+export function informalTask(task: string): string {
+  return `${task} Use the informal form (tykání) for the whole call, whatever is said above about vykání.`;
 }
 
 /** The secretary's task while the owner is away: no promise of a quick call back. */
@@ -411,7 +439,8 @@ export async function serve(config: Config, configPath?: string): Promise<void> 
         transcript: file,
         ...(note !== null ? { note } : {}),
       });
-      enqueue(config, { druh: call.callee.owner ? 'majitel' : 'rozhovor', cas: new Date(call.startedAt).toISOString(), od: call.from, presmerovano_z: call.forwardedFrom, delka_s: seconds, soubor: file });
+      const known = call.callee.owner ? null : contactByNumber(config, call.from);
+      enqueue(config, { druh: call.callee.owner ? 'majitel' : 'rozhovor', cas: new Date(call.startedAt).toISOString(), od: call.from, ...(known !== null ? { kdo: known.name } : {}), presmerovano_z: call.forwardedFrom, delka_s: seconds, soubor: file });
       log(`hovor od ${call.from} skončil (${call.endedBy}), ${seconds} s`);
     };
     // The measured gaps go into the transcript before anyone reads it.
@@ -485,7 +514,8 @@ export async function serve(config: Config, configPath?: string): Promise<void> 
         log(`hovor od ${from}: ${forwardedFrom ? `přesměrováno z ${forwardedFrom}, ne z čísel majitele` : 'přímý hovor z čísla, které není majitelovo'}, odmítnuto`);
         response.end(twiml('<Reject reason="busy"/>'));
         logCall(config, { who: `${from || 'neznámé číslo'}${forwardedFrom ? ` (přesměrováno z ${forwardedFrom})` : ''}`, kind: 'odmítnuto', info: { sid, status: 'busy', duration_seconds: 0, started: new Date().toISOString(), ring_seconds: null } });
-        enqueue(config, { druh: 'odmitnuto', cas: new Date().toISOString(), od: from, presmerovano_z: forwardedFrom, delka_s: 0, soubor: null });
+        const rejected = contactByNumber(config, from);
+        enqueue(config, { druh: 'odmitnuto', cas: new Date().toISOString(), od: from, ...(rejected !== null ? { kdo: rejected.name } : {}), presmerovano_z: forwardedFrom, delka_s: 0, soubor: null });
         return;
       }
       if (!incoming.enabled || incoming.greeting === undefined) {
@@ -541,14 +571,19 @@ export async function serve(config: Config, configPath?: string): Promise<void> 
         response.end(connect(sid, from, '', callee, conv.greeting, OWNER_CALLED));
         return;
       }
-      const callee: Callee = { number: from, name: `příchozí ${from || 'neznámé číslo'}`, owner: false, incoming: true };
-      log(`hovor od ${from}${forwardedFrom ? ` (přesměrováno z ${forwardedFrom})` : ''}`);
+      const contact = contactByNumber(config, from);
+      const callee: Callee = { number: from, name: contact !== null ? contact.name : `příchozí ${from || 'neznámé číslo'}`, owner: false, incoming: true };
+      log(`hovor od ${from}${contact !== null ? ` (${contact.name})` : ''}${forwardedFrom ? ` (přesměrováno z ${forwardedFrom})` : ''}`);
       const away = onVacation(config);
+      // The holiday greeting wins: it tells everybody the owner is away.
+      const personal = away === null && contact !== null ? contactGreeting(config, contact) : null;
       let task = away === null ? incoming.task : vacationTask(incoming.task, away);
+      if (contact !== null) task = contactTask(task, contact, personal !== null);
+      else if (incoming.informal) task = informalTask(task);
       const brief = lineBrief(config, vaultDir, from, forwardedFrom);
       if (brief !== null && 'problem' in brief) log(`hovor od ${from}: tahák sekretářky nejde použít: ${brief.problem}`);
       if (brief !== null && 'text' in brief) task = withBrief(task, brief.text);
-      response.end(connect(sid, from, forwardedFrom, callee, away?.greeting ?? incoming.greeting, task));
+      response.end(connect(sid, from, forwardedFrom, callee, away?.greeting ?? personal ?? incoming.greeting, task));
     });
   });
 
@@ -719,7 +754,8 @@ export async function collectRecordings(config: Config, log: (line: string) => v
       info: { sid: recording.call_sid, status: 'completed', duration_seconds: recording.duration_seconds, started: recording.created, ring_seconds: null },
       transcript: rel,
     });
-    enqueue(config, { druh: 'zaznamnik', cas: recording.created, od: parties.from, presmerovano_z: parties.forwarded_from, delka_s: recording.duration_seconds, soubor: rel });
+    const caller = contactByNumber(config, parties.from);
+    enqueue(config, { druh: 'zaznamnik', cas: recording.created, od: parties.from, ...(caller !== null ? { kdo: caller.name } : {}), presmerovano_z: parties.forwarded_from, delka_s: recording.duration_seconds, soubor: rel });
     await deleteRecording(keys, recording.sid);
     markCollected(config, recording.sid);
     saved += 1;
